@@ -2,12 +2,15 @@
 import argparse
 import base64
 import binascii
+import errno
 import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import uuid
 import zipfile
 from contextlib import closing
@@ -15,6 +18,8 @@ from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import journal_backup
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -207,7 +212,8 @@ def state(db):
         entries[entry["id"]] = entry
     for image in db.execute("SELECT id, entry_id, name FROM media WHERE entry_id IS NOT NULL ORDER BY rowid"):
         entries[image["entry_id"]]["images"].append({"id": image["id"], "name": image["name"]})
-    return {"entries": list(entries.values()), "drafts": [dict(r) for r in db.execute("SELECT * FROM drafts ORDER BY updated DESC")]}
+    return {"entries": list(entries.values()), "drafts": [dict(r) for r in db.execute("SELECT * FROM drafts ORDER BY updated DESC")],
+            "generation": journal_backup.generation(db)}
 
 
 def export_draft(db, record_id):
@@ -228,12 +234,10 @@ def export_draft(db, record_id):
 
 
 class JournalHandler(BaseHTTPRequestHandler):
-    def reply(self, status, data, content_type="application/json", filename=None):
-        if isinstance(data, dict):
-            data = json.dumps(data).encode()
+    def response_headers(self, status, size, content_type, filename=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -241,7 +245,44 @@ class JournalHandler(BaseHTTPRequestHandler):
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
+
+    def reply(self, status, data, content_type="application/json", filename=None):
+        if isinstance(data, dict):
+            data = json.dumps(data).encode()
+        self.response_headers(status, len(data), content_type, filename)
         self.wfile.write(data)
+
+    def handle_backup(self, db):
+        with tempfile.TemporaryDirectory(dir=self.server.db_path.parent, prefix=".backup-") as folder:
+            path = Path(folder) / "journal.sqlite3"
+            if self.command == "GET":
+                journal_backup.export_backup(db, path)
+                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%SZ")
+                with path.open("rb") as snapshot:
+                    self.response_headers(200, path.stat().st_size, "application/octet-stream",
+                                          f"fieldnotes-{stamp}.sqlite3")
+                    shutil.copyfileobj(snapshot, self.wfile, length=1024 * 1024)
+                return
+            if self.command != "POST":
+                raise Problem(405, "Use GET to download or POST to restore a backup.")
+            if self.headers.get("Content-Type") != "application/octet-stream":
+                raise Problem(415, "Upload a full Fieldnotes backup file.")
+            size = int(self.headers.get("Content-Length", 0))
+            if size < 100 or self.rfile.read(16) != b"SQLite format 3\x00":
+                raise Problem(400, "Choose a Fieldnotes SQLite backup file.")
+            if size > shutil.disk_usage(folder).free:
+                raise Problem(507, "The server needs more free disk space to restore this backup.")
+            with path.open("wb") as upload:
+                upload.write(b"SQLite format 3\x00")
+                remaining = size - 16
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise Problem(400, "The upload ended early. Select the file and try again.")
+                    upload.write(chunk)
+                    remaining -= len(chunk)
+            journal_backup.restore_backup(db, path, self.headers.get("X-Fieldnotes-Generation", "initial"))
+            self.reply(200, {"restored": True})
 
     def dispatch(self):
         host = self.headers.get("Host", "")
@@ -252,6 +293,8 @@ class JournalHandler(BaseHTTPRequestHandler):
             raise Problem(403, "Open Fieldnotes to make changes.")
         path = urlsplit(self.path).path
         with closing(connect(self.server.db_path)) as db, db:
+            if path == "/api/backup":
+                return self.handle_backup(db)
             if self.command == "GET":
                 assets = {"/": ("index.html", "text/html; charset=utf-8"), "/app.css": ("app.css", "text/css"),
                           "/app.js": ("app.js", "text/javascript"), "/favicon.svg": ("favicon.svg", "image/svg+xml")}
@@ -285,6 +328,7 @@ class JournalHandler(BaseHTTPRequestHandler):
                     if not isinstance(data, dict):
                         raise Problem(400, "A JSON object is required.")
                     db.execute("BEGIN IMMEDIATE")
+                    journal_backup.check_generation(db, self.headers.get("X-Fieldnotes-Generation", "initial"))
                     if self.command == "DELETE":
                         check_version(db, table, record_id, data)
                         db.execute(f"DELETE FROM {table} WHERE id=?", (record_id,))
@@ -301,10 +345,18 @@ class JournalHandler(BaseHTTPRequestHandler):
             self.dispatch()
         except Problem as error:
             self.reply(error.status, {"error": str(error)})
+        except journal_backup.InvalidBackup as error:
+            self.reply(400, {"error": str(error)})
+        except journal_backup.JournalChanged as error:
+            self.reply(409, {"error": str(error)})
         except (ValueError, UnicodeError):
             self.reply(400, {"error": "The submitted data could not be read."})
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except OSError as error:
+            if error.errno != errno.ENOSPC:
+                raise
+            self.reply(507, {"error": "The server needs more free disk space for this operation."})
         except sqlite3.Error as error:
             print(f"Database error: {error}", file=sys.stderr)
             self.reply(503, {"error": "The journal could not access its database. Try again."})

@@ -8,6 +8,7 @@ const iconPaths = {
   scratch:'<path d="M4 4h14v7M4 4v16h8m0-4 7.5-7.5 2 2L14 18l-3 1zM8 8h6M8 12h3"/>',
   journal:'<path d="M3 4c3-1 6-1 9 1 3-2 6-2 9-1v15c-3-1-6-1-9 1-3-2-6-2-9-1zM12 5v15"/>',
   drafts:'<path d="M7 3h9l4 4v14H7zM16 3v5h4M4 6v12M10 12h7m-7 4h5"/>',
+  backups:'<path d="M4 4h16v5H4zM6 9v11h12V9m-8 4h4"/>',
   board:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/>',
   plus:'<path d="M12 5v14M5 12h14"/>',
   attach:'<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9m-6 12 8-8"/>',
@@ -49,7 +50,7 @@ function notify(message) {
   notify.timer=setTimeout(()=>$("#toast").textContent="",4000);
 }
 async function request(path, method="GET", data) {
-  const response=await fetch(path, {method, ...(data ? {headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)} : {})});
+  const response=await fetch(path, {method, ...(data ? {headers:{"Content-Type":"application/json","X-Fieldnotes-Generation":state.generation || "initial"}, body:JSON.stringify(data)} : {})});
   const result=await response.json();
   if (!response.ok) throw Error(result.error || "The request failed.");
   return result;
@@ -67,7 +68,7 @@ function locationParts() {
 }
 function refreshState() { return request("/api/state").then(value=>{state=value;}); }
 function nav(page) {
-  const items=[["dashboard","Dashboard"],["scratch","Scratch pad"],["journal","Journal"],["drafts","Drafts"]];
+  const items=[["dashboard","Dashboard"],["scratch","Scratch pad"],["journal","Journal"],["drafts","Drafts"],["backups","Backups"]];
   const current=({entry:"journal",draft:"drafts",attention:"dashboard"})[page] || page;
   $("#nav").innerHTML=items.map(([key,label])=>'<a href="#'+key+'"'+(current===key?' aria-current="page"':'')+'>'+icon(key)+esc(label)+'</a>').join("");
   $("#projects").innerHTML=unique(state.entries.map(n=>n.project)).map(p=>'<a href="'+esc(urlFilter("project",p))+'"><span class="project-dot"></span>'+esc(p)+'</a>').join("");
@@ -171,6 +172,17 @@ function draftView(id) {
     '<button class="link-btn danger" type="button" data-action="delete-draft">Delete draft</button></div><p class="notice" role="alert"></p></form>';
 }
 function missing() { return '<h1>Item not found</h1><a class="link-btn" href="#journal">Open journal</a>'; }
+function backups() {
+  return header("Backups", "Journal data")+
+    '<div class="stack detail"><section class="card stack"><h2>Download your journal</h2>'+
+    '<p>Save a copy of all saved notes, images, drafts, bookmarks, and dashboard items to this device.</p>'+
+    '<div><a class="btn primary" href="/api/backup" download>Download full backup</a></div></section>'+
+    '<form id="restore-form" class="card stack"><h2>Restore from a backup</h2>'+
+    '<p>Restoring replaces the entire saved journal. Download the current journal first if you want to keep a copy.</p>'+
+    '<label>Fieldnotes backup file<input required type="file" name="backup" accept=".sqlite3,.sqlite,.db,application/octet-stream"></label>'+
+    '<div><button type="submit" class="btn">Restore journal</button></div>'+
+    '<p class="meta" role="status"></p><p class="notice" role="alert"></p></form></div>';
+}
 function render() {
   const {page,id,params}=locationParts();
   nav(page);
@@ -181,6 +193,7 @@ function render() {
   else if (page==="attention") main.innerHTML=header("On your radar","All attention items",newButton())+["A","B","C"].map(p=>group(p,true)).join("");
   else if (page==="drafts") main.innerHTML=drafts();
   else if (page==="draft") main.innerHTML=draftView(id);
+  else if (page==="backups") main.innerHTML=backups();
   else main.innerHTML=missing();
   document.title=(main.querySelector("h1")?.textContent || "Project journal")+" · Fieldnotes";
   filterNotes();
@@ -281,7 +294,26 @@ async function saveDraft(form) {
   await refreshState();
 }
 async function submit(form) {
-  if (form.id==="scratch-form") {
+  if (form.id==="restore-form") {
+    const file=form.elements.backup.files[0];
+    if (!file || !confirm("Replace all saved journal data with the contents of "+file.name+"?")) return;
+    const status=form.querySelector('[role="status"]');
+    status.textContent="Restoring journal…";
+    try {
+      const response=await fetch("/api/backup", {method:"POST", body:file, headers:{
+        "Content-Type":"application/octet-stream", "X-Fieldnotes-Generation":state.generation || "initial"
+      }});
+      const result=await response.json();
+      if (!response.ok) throw Error(result.error || "Restore failed.");
+    } catch(error) {
+      status.textContent="";
+      throw error;
+    }
+    form.reset();
+    status.textContent="Journal restored.";
+    await refreshState();
+    nav(locationParts().page);
+  } else if (form.id==="scratch-form") {
     const body=$("#jot").value;
     if (!body.trim()&&!scratchImages.length) throw Error("Add a thought, link, or image first.");
     const images=await encodeFiles(scratchImages);

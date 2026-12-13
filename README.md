@@ -24,11 +24,11 @@ New journals include one editable starter entry, **Where I left off**.
 
 ## Back up or move
 
-The entire saved notebook, including uploaded images and drafts, lives in `data/fieldnotes.sqlite3` next to `server.py`. This directory is ignored by Git. To back up, stop Fieldnotes and copy the `data` directory. To restore, start Fieldnotes with the backed-up directory:
+Open **Backups → Download full backup** to save a dated SQLite file to your device while Fieldnotes is running. It includes every saved entry and jot, projects and subjects, dashboard priorities and dates, bookmarks, drafts, and image files. Save any unfinished edits or scratch text first. Keep a copy outside the machine hosting Fieldnotes.
 
-```sh
-python3 server.py --data-dir /path/to/restored-data
-```
+To recover on another machine, start Fieldnotes there and open **Backups**. Choose the downloaded file, select **Restore journal**, and confirm the replacement. You can download the current journal first. The app checks the backup and restores all records in one transaction. Entries keep their IDs, dates, and links to images. Reload other open tabs after a restore.
+
+The live database is `data/fieldnotes.sqlite3` next to `server.py`. An offline copy of that file from a compatible Fieldnotes version can also be imported. Full backups contain your private journal data in an unencrypted file.
 
 A future droplet installation can use this application and the same data directory. For private access, run it on the droplet's loopback interface and forward its port over SSH:
 
